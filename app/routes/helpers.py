@@ -34,22 +34,22 @@ def is_available(check_in, check_out):
 
 
 def get_payment_summary(reservation):
-    tax_note = ''
-    if reservation.tourist_tax_amount:
-        tax_note = f' (incl. city tax €{reservation.tourist_tax_amount:.2f})'
+    amounts = get_reservation_amounts(reservation)
+    tax_note = f' (incl. city tax €{amounts["city_tax"]:.2f})' if amounts['city_tax'] else ''
+    total = amounts['grand_total']
+    paid = amounts['amount_paid']
     if reservation.payment_method == 'stripe':
-        paid = reservation.amount_paid or reservation.total_price
         if reservation.payment_status == 'deposit_paid':
             return (
-                f'Stripe deposit paid (€{paid:.2f} of €{reservation.total_price:.2f} total, '
-                f'balance due €{reservation.total_price - paid:.2f}){tax_note}'
+                f'Stripe deposit paid (€{paid:.2f} of €{total:.2f} total, '
+                f'balance due €{amounts["balance"]:.2f}){tax_note}'
             )
-        return f'Paid via Stripe (€{reservation.total_price:.2f}){tax_note}'
+        return f'Paid via Stripe (€{paid or total:.2f}){tax_note}'
     elif reservation.payment_method == 'iban':
-        return f'Pending Bank Transfer (Total: €{reservation.total_price:.2f}){tax_note}'
+        return f'Pending Bank Transfer (Total: €{total:.2f}){tax_note}'
     elif reservation.payment_method == 'cash':
-        return f'Cash on Arrival (Total: €{reservation.total_price:.2f}){tax_note}'
-    return f'Total: €{reservation.total_price:.2f}{tax_note}'
+        return f'Cash on Arrival (Total: €{total:.2f}){tax_note}'
+    return f'Total: €{total:.2f}{tax_note}'
 
 
 def calculate_refund_percentage(check_in_date):
@@ -250,6 +250,8 @@ def send_pending_payment_email(reservation):
         cancel_url = url_for('routes.cancel_reservation', token=reservation.cancel_token, _external=True)
         apt = get_apartment()
         payment_summary = get_payment_summary(reservation)
+        nights = (reservation.check_out - reservation.check_in).days
+        total = get_reservation_amounts(reservation)['grand_total']
 
         if not reservation.checkin_token:
             reservation.checkin_token = secrets.token_urlsafe(32)
@@ -267,6 +269,8 @@ def send_pending_payment_email(reservation):
                 cancel_url=cancel_url,
                 checkin_url=checkin_url,
                 days_until_checkin=(reservation.check_in - date.today()).days,
+                nights=nights,
+                total=total,
                 payment_summary=payment_summary,
                 apartment=apt,
             ),
@@ -373,7 +377,7 @@ def create_tourist_tax_payment_session(reservation):
 
 def create_balance_payment_session(reservation):
     """Create a Stripe checkout Session to collect a reservation's outstanding balance."""
-    remaining = round((reservation.total_price - (reservation.amount_paid or 0.0)), 2)
+    remaining = get_reservation_amounts(reservation)['balance']
     if remaining <= 0:
         return None
 
@@ -409,48 +413,92 @@ def create_balance_payment_session(reservation):
         return None
 
 
-def get_stay_payment_breakdown(reservation, apartment=None):
-    """Return the amounts to show on a stay-payment link.
+def get_reservation_amounts(reservation, apartment=None, treat_stored_as_total=False):
+    """Return the canonical billing amounts for a reservation.
 
-    ``Reservation.total_price`` is treated as the accommodation (net) amount;
-    the city tax is calculated from dates/adults with the same pricing helpers
-    used by the public booking flow. The full-payment discount is applied to the
-    grand total (accommodation + city tax), matching the checkout page.
+    ``Reservation.total_price`` is the net accommodation amount for bookings
+    created by the website and for receipts. For bookings entered/imported in
+    the calendar it may instead be the guest-facing all-in amount; callers that
+    work with those reservations (e.g. the public pay page) can pass
+    ``treat_stored_as_total=True`` to interpret it as the grand total already
+    including the city tax.
     """
     apartment = apartment or get_apartment()
-
-    accommodation = round(float(reservation.total_price or 0.0), 2)
-    if accommodation <= 0:
-        accommodation = calculate_dynamic_total(
-            reservation.check_in,
-            reservation.check_out,
-            num_guests=reservation.num_guests or 2,
-            base_rate=apartment.price_per_night if apartment else 130.0,
-        )
-
+    stored = round(float(reservation.total_price or 0.0), 2)
     adults = reservation.num_adults or reservation.num_guests or 2
-    city_tax = calculate_city_tax(reservation.check_in, reservation.check_out, adults, apartment)
-    total = round(accommodation + city_tax, 2)
-    full_payment = apply_full_payment_discount(total)
+    tax = calculate_city_tax(reservation.check_in, reservation.check_out, adults, apartment)
+    dynamic = calculate_dynamic_total(
+        reservation.check_in,
+        reservation.check_out,
+        num_guests=reservation.num_guests or 2,
+        base_rate=apartment.price_per_night if apartment else 130.0,
+    )
+
+    # Website bookings store the net accommodation and keep the tax separately
+    # (tourist_tax_amount); imported/manual bookings often store the all-in
+    # guest amount with no tax column set.
+    if not treat_stored_as_total:
+        stored_is_net = bool(reservation.tourist_tax_amount) or (reservation.source or '') in ('direct', 'stripe')
+        treat_stored_as_total = not stored_is_net
+
+    if treat_stored_as_total:
+        grand_total = stored if stored > 0 else dynamic
+        city_tax = min(tax, grand_total)
+        accommodation = round(max(grand_total - city_tax, 0.0), 2)
+    else:
+        accommodation = stored if stored > 0 else dynamic
+        city_tax = tax
+        grand_total = round(accommodation + city_tax, 2)
+
     amount_paid = round(float(reservation.amount_paid or 0.0), 2)
+    full_payment = apply_full_payment_discount(grand_total)
+    deposit = round(grand_total * 0.30, 2)
 
     return {
-        'accommodation': accommodation,
-        'city_tax': city_tax,
-        'total': total,
+        'accommodation': round(accommodation, 2),
+        'city_tax': round(city_tax, 2),
+        'grand_total': round(grand_total, 2),
         'full_payment': full_payment,
-        'savings': round(total - full_payment, 2),
+        'discount': round(grand_total - full_payment, 2),
+        'deposit': deposit,
         'amount_paid': amount_paid,
-        'amount_due_full': round(max(total - amount_paid, 0.0), 2),
-        'amount_due_full_payment': round(max(full_payment - amount_paid, 0.0), 2),
+        'balance': round(max(grand_total - amount_paid, 0.0), 2),
+    }
+
+
+def get_stay_payment_breakdown(reservation, apartment=None):
+    """Amounts to show on the public stay-payment page.
+
+    A reservation entered/imported in the calendar usually stores the
+    guest-facing all-in amount in ``total_price``. To avoid adding the city tax
+    twice we treat it as the grand total. Reservations that already paid a
+    deposit are handled as net accommodation so only the real balance is shown.
+    """
+    use_gross = reservation.payment_status != 'deposit_paid' and not (reservation.amount_paid or 0)
+    amounts = get_reservation_amounts(reservation, apartment, treat_stored_as_total=use_gross)
+
+    return {
+        'accommodation': amounts['accommodation'],
+        'city_tax': amounts['city_tax'],
+        'total': amounts['grand_total'],
+        'full_payment': amounts['full_payment'],
+        'savings': amounts['discount'],
+        'deposit': amounts['deposit'],
+        'amount_paid': amounts['amount_paid'],
+        'amount_due_full': amounts['balance'],
+        'amount_due_full_payment': round(max(amounts['full_payment'] - amounts['amount_paid'], 0.0), 2),
+        'amount_due_deposit': round(max(amounts['deposit'] - amounts['amount_paid'], 0.0), 2),
+        'balance_after_deposit': round(max(amounts['grand_total'] - amounts['deposit'], 0.0), 2),
+        'balance': amounts['balance'],
     }
 
 
 def create_stay_payment_session(reservation, amount, plan='full'):
     """Create a Stripe checkout Session to collect the stay amount.
 
-    ``plan`` is ``'full'`` (pay the whole total) or ``'discounted'`` (5% off
-    when paying in full today). Returns the Session or None on failure.
+    ``plan`` is ``'discounted'`` (pay the whole total with 5% off today),
+    ``'deposit'`` (30% now) or ``'balance'`` (remaining balance). Returns the
+    Session or None on failure.
     """
     amount = round(float(amount or 0.0), 2)
     if amount <= 0:
@@ -493,7 +541,7 @@ def send_balance_invoice_email(reservation, payment_url):
     try:
         apt = get_apartment()
         sender_email = 'lotto235roma@gmail.com'
-        remaining = round((reservation.total_price - (reservation.amount_paid or 0.0)), 2)
+        remaining = get_reservation_amounts(reservation)['balance']
 
         guest_payload = {
             'sender': {'name': 'Lotto235 Garbatella', 'email': sender_email},
@@ -532,7 +580,7 @@ def send_balance_invoice_reminders():
     sent = 0
     failed = []
     for res in reservations:
-        remaining = round((res.total_price - (res.amount_paid or 0.0)), 2)
+        remaining = get_reservation_amounts(res)['balance']
         if remaining <= 0:
             continue
         session = create_balance_payment_session(res)

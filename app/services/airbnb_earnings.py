@@ -40,12 +40,39 @@ def _parse_date(s: str) -> date | None:
     if not s:
         return None
     s = str(s).strip()
-    for fmt in ('%m/%d/%Y', '%m/%d/%y', '%d/%m/%Y', '%d/%m/%y', '%Y-%m-%d', '%Y/%m/%d'):
+    for fmt in ('%d/%m/%Y', '%m/%d/%Y', '%d/%m/%y', '%m/%d/%y', '%Y-%m-%d', '%Y/%m/%d'):
         try:
             return datetime.strptime(s, fmt).date()
         except ValueError:
             continue
     return None
+
+
+def _parse_date_pair(start_s: str, end_s: str, nights: int) -> tuple[date | None, date | None]:
+    """Parse a stay's start/end dates with one consistent format.
+
+    Ambiguous values like ``02/01/2027`` mean Jan 2 in DD/MM/YYYY and Feb 1 in
+    MM/DD/YYYY. When the export includes a Nights column we pick the format that
+    reproduces it, preferring Italian DD/MM/YYYY first.
+    """
+    formats = ('%d/%m/%Y', '%m/%d/%Y', '%d/%m/%y', '%m/%d/%y', '%Y-%m-%d', '%Y/%m/%d')
+    fallback = None
+    for fmt in formats:
+        try:
+            start = datetime.strptime(str(start_s).strip(), fmt).date()
+            end = datetime.strptime(str(end_s).strip(), fmt).date()
+        except (ValueError, TypeError, AttributeError):
+            continue
+        if fallback is None:
+            fallback = (start, end)
+        if nights:
+            if (end - start).days == nights:
+                return start, end
+        elif end > start:
+            return start, end
+    if fallback:
+        return fallback
+    return _parse_date(start_s), _parse_date(end_s)
 
 
 def parse_earnings_csv(file_bytes: bytes | str) -> dict:
@@ -103,8 +130,7 @@ def parse_earnings_csv(file_bytes: bytes | str) -> dict:
         service = _fnum(r.get('Service fee'))
         cleaning = _fnum(r.get('Cleaning fee'))
         airbnb_tax = _fnum(r.get('Airbnb remitted tax'))
-        start = _parse_date(r.get('Start date') or '')
-        end = _parse_date(r.get('End date') or '')
+        start, end = _parse_date_pair(r.get('Start date') or '', r.get('End date') or '', nights)
         payout_date = _parse_date(r.get('Date') or '')
 
         entry = {

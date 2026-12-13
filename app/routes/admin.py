@@ -27,6 +27,7 @@ from app.routes.helpers import (
     create_balance_payment_session,
     create_tourist_tax_payment_session,
     get_apartment,
+    get_reservation_amounts,
     get_stay_payment_breakdown,
 )
 
@@ -689,6 +690,13 @@ def admin_earnings() -> Response | str:
                         cancelled_earnings_kept = 0
                         is_res_report = result.get('report') == 'reservations'
                         _ota_sources = ('airbnb', 'booking', 'booking_com', 'vrbo')
+                        # Stay dates that still have a live booking in this upload: a
+                        # cancelled row for the same dates must not cancel the new one.
+                        active_date_pairs = {
+                            (e.get('start'), e.get('end'))
+                            for e in result['per_code']
+                            if not e.get('is_cancelled') and e.get('start') and e.get('end')
+                        }
                         for entry in result['per_code']:
                             code = entry['code']
                             if entry.get('is_cancelled'):
@@ -710,12 +718,14 @@ def admin_earnings() -> Response | str:
                                         cancelled_earnings_kept += 1
                                 res = Reservation.query.filter_by(external_uid=code).first()
                                 if not res and entry.get('start') and entry.get('end'):
-                                    res = Reservation.query.filter(
-                                        Reservation.check_in == entry['start'],
-                                        Reservation.check_out == entry['end'],
-                                        Reservation.status != 'cancelled',
-                                        Reservation.source.in_(_ota_sources),
-                                    ).first()
+                                    pair = (entry['start'], entry['end'])
+                                    if pair not in active_date_pairs:
+                                        res = Reservation.query.filter(
+                                            Reservation.check_in == entry['start'],
+                                            Reservation.check_out == entry['end'],
+                                            Reservation.status != 'cancelled',
+                                            Reservation.source.in_(_ota_sources),
+                                        ).first()
                                 if res and res.status != 'cancelled':
                                     res.status = 'cancelled'
                                     cancelled_marked += 1
@@ -2546,7 +2556,7 @@ def admin_charge_balance(res_id: int) -> Response | str:
         flash('Reservation does not have an outstanding balance.', 'warning')
         return redirect(url_for('routes.admin_dashboard'))
 
-    remaining = round((res.total_price - (res.amount_paid or 0.0)), 2)
+    remaining = get_reservation_amounts(res)['balance']
     if remaining <= 0:
         flash('No balance remaining.', 'info')
         return redirect(url_for('routes.admin_dashboard'))
@@ -2586,8 +2596,8 @@ def balance_payment_success() -> Response | str:
         return redirect(url_for('routes.home'))
 
     res.payment_status = 'paid'
-    remaining = round((res.total_price - (res.amount_paid or 0.0)), 2)
-    res.amount_paid = (res.amount_paid or 0.0) + remaining
+    remaining = get_reservation_amounts(res)['balance']
+    res.amount_paid = round((res.amount_paid or 0.0) + remaining, 2)
     res.balance_payment_intent_id = checkout_session.get('payment_intent')
     db.session.commit()
 

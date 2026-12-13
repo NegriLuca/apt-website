@@ -6,7 +6,13 @@ from flask_login import current_user, login_required
 from app import csrf, db, limiter
 from app.models import CleaningAccess, Coupon, Reservation
 from app.routes import bp
-from app.routes.helpers import calculate_dynamic_total, get_apartment, is_available
+from app.routes.helpers import (
+    apply_full_payment_discount,
+    calculate_city_tax,
+    calculate_dynamic_total,
+    get_apartment,
+    is_available,
+)
 from app.services.email_service import send_admin_checkin_notification
 from app.services.smart_lock import SmartLockError, get_nuki_service, get_shelly_service
 
@@ -99,6 +105,7 @@ def api_calculate_price():
     check_in_str = request.args.get('check_in')
     check_out_str = request.args.get('check_out')
     guests = request.args.get('guests', 2, type=int)
+    adults = request.args.get('adults', guests, type=int)
 
     if not check_in_str or not check_out_str:
         return jsonify({'error': 'Missing dates'}), 400
@@ -118,6 +125,8 @@ def api_calculate_price():
     apartment = get_apartment()
     base_rate = apartment.price_per_night if apartment else 130.0
     total = calculate_dynamic_total(check_in, check_out, num_guests=guests, base_rate=base_rate)
+    city_tax = calculate_city_tax(check_in, check_out, adults, apartment)
+    grand_total = round(total + city_tax, 2)
 
     return jsonify(
         {
@@ -126,8 +135,14 @@ def api_calculate_price():
             'check_out': check_out_str,
             'nights': (check_out - check_in).days,
             'guests': guests,
+            'adults': adults,
             'base_rate': base_rate,
             'total': total,
+            'accommodation': total,
+            'city_tax': city_tax,
+            'grand_total': grand_total,
+            'full_payment_total': apply_full_payment_discount(grand_total),
+            'deposit_total': round(grand_total * 0.30, 2),
             'currency': 'EUR',
         }
     )

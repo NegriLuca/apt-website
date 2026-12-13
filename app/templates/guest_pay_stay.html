@@ -69,26 +69,43 @@
             <div class="alert alert-success border-0 py-4 text-center" role="alert">
                 <i class="bi bi-check-circle-fill me-1"></i> {{ _('This reservation is already fully paid. Thank you!') }}
             </div>
+            {% elif has_partial_payment %}
+            <div class="d-grid gap-3 mb-4">
+                <form method="POST" action="{{ url_for('routes.guest_pay_stay_checkout', token=token) }}">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}"/>
+                    <input type="hidden" name="plan" value="balance"/>
+                    <button type="submit" class="btn-luxury-primary w-100 py-3 fw-bold">
+                        {{ _('Pay remaining balance') }} €{{ "%.2f"|format(breakdown.balance) }}
+                    </button>
+                </form>
+            </div>
+            <p class="text-center text-muted small">
+                {{ _("You will be redirected to Stripe's secure checkout page.") }}
+            </p>
             {% else %}
             <div class="d-grid gap-3 mb-4">
                 <form method="POST" action="{{ url_for('routes.guest_pay_stay_checkout', token=token) }}">
                     <input type="hidden" name="csrf_token" value="{{ csrf_token() }}"/>
                     <input type="hidden" name="plan" value="discounted"/>
                     <button type="submit" class="btn-luxury-primary w-100 py-3 fw-bold">
-                        {{ _('Pay') }} €{{ "%.2f"|format(breakdown.amount_due_full_payment) }}
+                        {{ _('Pay in full today') }} €{{ "%.2f"|format(breakdown.amount_due_full_payment) }}
                         — {{ _('save') }} {{ full_pay_discount_pct }}%
                     </button>
                     <div class="text-center small text-success mt-1">
-                        {{ _('Pay in full today and save') }} €{{ "%.2f"|format(breakdown.savings) }}
+                        {{ _('You save') }} €{{ "%.2f"|format(breakdown.savings) }}
                     </div>
                 </form>
 
                 <form method="POST" action="{{ url_for('routes.guest_pay_stay_checkout', token=token) }}">
                     <input type="hidden" name="csrf_token" value="{{ csrf_token() }}"/>
-                    <input type="hidden" name="plan" value="full"/>
+                    <input type="hidden" name="plan" value="deposit"/>
                     <button type="submit" class="btn btn-outline-secondary w-100 py-3">
-                        {{ _('Pay the full amount') }} €{{ "%.2f"|format(breakdown.amount_due_full) }}
+                        {{ _('Pay 30%% deposit now') }} €{{ "%.2f"|format(breakdown.amount_due_deposit) }}
                     </button>
+                    <div class="text-center small text-muted mt-1">
+                        {{ _('Remaining balance of') }} €{{ "%.2f"|format(breakdown.balance_after_deposit) }}
+                        {{ _('due later — no discount') }}
+                    </div>
                 </form>
             </div>
             <p class="text-center text-muted small">

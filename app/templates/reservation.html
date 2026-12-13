@@ -87,6 +87,8 @@
                     <p class="mb-0">
                         <strong class="text-uppercase small">{{ _('Total price:') }}</strong> <span id="price_calculation_row" class="fw-bold fs-4 ms-2 text-dark">€<span id="total">0</span></span>
                     </p>
+                    <div id="price_breakdown" class="small text-muted mt-1"></div>
+                    <div id="full_payment_note" class="small text-success mt-1"></div>
                 </div>
 
                 {{ form.submit(class="btn-luxury-primary w-100 py-3 fw-bold mt-4") }}
@@ -121,6 +123,8 @@ document.addEventListener("DOMContentLoaded", function() {
     const disabledDates = {{ disabled_dates | tojson | default('[]') }};
     const checkinBlocked = {{ checkin_blocked | tojson | default('[]') }};
     let currentBaseTotal = 0;
+    let currentCityTax = 0;
+    let currentGrandTotal = 0;
 
     const dateRangeEl = document.getElementById("date_range");
     if (!dateRangeEl) return;
@@ -134,6 +138,8 @@ document.addEventListener("DOMContentLoaded", function() {
     const couponMessage = document.getElementById("coupon_message");
     const appliedCouponHiddenInput = document.getElementById("applied_coupon_code");
     const priceCalculationRow = document.getElementById("price_calculation_row");
+    const priceBreakdown = document.getElementById("price_breakdown");
+    const fullPaymentNote = document.getElementById("full_payment_note");
     const numAdultsSelect = document.getElementById("num_adults");
     const numChildrenSelect = document.getElementById("num_children");
     const guestsLimitMsg = document.getElementById("guests_limit_msg");
@@ -163,6 +169,35 @@ document.addEventListener("DOMContentLoaded", function() {
     const couponAppliedSuccess = `{{ _('Success! Code applied.') }}`;
     const connectionWarning = `{{ _('Connection validation runtime warning.') }}`;
 
+    function money(value) {
+        return Number(value || 0).toFixed(2);
+    }
+
+    function renderPrice(accommodation, cityTax) {
+        currentBaseTotal = Number(accommodation || 0);
+        currentCityTax = Number(cityTax || 0);
+        currentGrandTotal = currentBaseTotal + currentCityTax;
+        if (priceCalculationRow) {
+            priceCalculationRow.innerHTML = `€<span id="total">${money(currentGrandTotal)}</span>`;
+        }
+        if (priceBreakdown) {
+            priceBreakdown.textContent = `{{ _('Accommodation') }} €${money(currentBaseTotal)} · {{ _('City tax') }} €${money(currentCityTax)} · {{ _('Total') }} €${money(currentGrandTotal)}`;
+        }
+        if (fullPaymentNote) {
+            const discounted = currentGrandTotal * 0.95;
+            fullPaymentNote.textContent = `{{ _('Pay in full today and save') }} 5%: €${money(discounted)}`;
+        }
+    }
+
+    function clearPrice() {
+        currentBaseTotal = 0;
+        currentCityTax = 0;
+        currentGrandTotal = 0;
+        if (priceCalculationRow) priceCalculationRow.innerHTML = '€<span id="total">0</span>';
+        if (priceBreakdown) priceBreakdown.textContent = '';
+        if (fullPaymentNote) fullPaymentNote.textContent = '';
+    }
+
     function findNextDisabledDate(startDate) {
         return disabledDates
             .map(d => new Date(d))
@@ -171,9 +206,8 @@ document.addEventListener("DOMContentLoaded", function() {
     }
 
     function resetPrice() {
-        currentBaseTotal = 0;
+        clearPrice();
         if (nightsEl) nightsEl.textContent = "0";
-        if (priceCalculationRow) priceCalculationRow.innerHTML = '€<span id="total">0</span>';
         if (hiddenCheckIn) hiddenCheckIn.value = "";
         if (hiddenCheckOut) hiddenCheckOut.value = "";
         
@@ -201,14 +235,12 @@ document.addEventListener("DOMContentLoaded", function() {
                         couponMessage.innerText = couponAppliedSuccess;
                         if (appliedCouponHiddenInput) appliedCouponHiddenInput.value = data.code;
                         
-                        if (priceCalculationRow) {
-                            priceCalculationRow.innerHTML = `<del class="text-muted">€${currentBaseTotal.toFixed(2)}</del> <span class="text-success fw-bold fs-4">€${data.new_total.toFixed(2)}</span>`;
-                        }
+                        renderPrice(data.new_total, currentCityTax);
                     } else {
                         couponMessage.className = "small mt-2 text-danger";
                         couponMessage.innerText = data.message;
                         if (appliedCouponHiddenInput) appliedCouponHiddenInput.value = "";
-                        if (priceCalculationRow) priceCalculationRow.innerHTML = `€<span id="total">${currentBaseTotal.toFixed(2)}</span>`;
+                        renderPrice(currentBaseTotal, currentCityTax);
                     }
                 })
                 .catch(err => {
@@ -225,8 +257,9 @@ document.addEventListener("DOMContentLoaded", function() {
         const checkInStr = hiddenCheckIn.value;
         const checkOutStr = hiddenCheckOut.value;
         const numGuests = getTotalGuests();
+        const numAdults = numAdultsSelect ? parseInt(numAdultsSelect.value) || 2 : 2;
 
-        fetch(`/api/calculate-price?check_in=${checkInStr}&check_out=${checkOutStr}&guests=${numGuests}`)
+        fetch(`/api/calculate-price?check_in=${checkInStr}&check_out=${checkOutStr}&guests=${numGuests}&adults=${numAdults}`)
             .then(res => res.json())
             .then(data => {
                 if (data.error) {
@@ -234,12 +267,8 @@ document.addEventListener("DOMContentLoaded", function() {
                     return;
                 }
 
-                currentBaseTotal = data.total;
-
                 if (nightsEl) nightsEl.textContent = data.nights;
-                if (priceCalculationRow) {
-                    priceCalculationRow.innerHTML = `€<span id="total">${data.total.toFixed(2)}</span>`;
-                }
+                renderPrice(data.accommodation, data.city_tax);
                 // Clear any applied coupon since base total changed
                 if (couponBox) couponBox.value = "";
                 if (couponMessage) couponMessage.innerText = "";
@@ -290,7 +319,7 @@ document.addEventListener("DOMContentLoaded", function() {
                         setTimeout(function() { msg.style.display = "none"; }, 3000);
                     }
                     if (nightsEl) nightsEl.textContent = '0';
-                    if (priceCalculationRow) priceCalculationRow.innerHTML = '€<span id="total">0</span>';
+                    clearPrice();
                     return;
                 }
                 return;
@@ -317,11 +346,12 @@ document.addEventListener("DOMContentLoaded", function() {
                 const checkInStr = instance.formatDate(checkIn, "Y-m-d");
                 const checkOutStr = instance.formatDate(checkOut, "Y-m-d");
                 const numGuests = getTotalGuests();
+                const numAdults = numAdultsSelect ? parseInt(numAdultsSelect.value) || 2 : 2;
 
                 if (hiddenCheckIn) hiddenCheckIn.value = checkInStr;
                 if (hiddenCheckOut) hiddenCheckOut.value = checkOutStr;
 
-                fetch(`/api/calculate-price?check_in=${checkInStr}&check_out=${checkOutStr}&guests=${numGuests}`)
+                fetch(`/api/calculate-price?check_in=${checkInStr}&check_out=${checkOutStr}&guests=${numGuests}&adults=${numAdults}`)
                     .then(res => res.json())
                     .then(data => {
                         if (data.error) {
@@ -330,12 +360,8 @@ document.addEventListener("DOMContentLoaded", function() {
                             return;
                         }
 
-                        currentBaseTotal = data.total;
-
                         if (nightsEl) nightsEl.textContent = data.nights;
-                        if (priceCalculationRow) {
-                            priceCalculationRow.innerHTML = `€<span id="total">${data.total.toFixed(2)}</span>`;
-                        }
+                        renderPrice(data.accommodation, data.city_tax);
                     })
                     .catch(err => {
                         console.error("Failed to connect to backend pricing calculus stream:", err);

@@ -274,3 +274,36 @@ def test_sync_button_matches_upload_behavior(client, app):
         assert rc.status == 'cancelled'
         assert rc.total_price == 100.0
         assert rc.guest_name == 'Georgios Banasakis'
+
+
+REUSED_DATES_CSV = (
+    'N° di prenotazione,Nome ospite(i),Arrivo,Partenza,Stato,Persone,Adulti,Bambini,'
+    'Prezzo,% commissione,Importo commissione,Durata (notti)\n'
+    '111,Old Guest,2026-12-31,2027-01-02,cancelled_by_guest,2,2,0,200 EUR,18.0,36.00 EUR,2\n'
+    '222,New Guest,2026-12-31,2027-01-02,ok,2,2,0,250 EUR,18.0,45.00 EUR,2\n'
+)
+
+
+def test_cancelled_row_does_not_cancel_a_new_booking_for_the_same_dates(client, app):
+    """A cancelled old code must not swipe the new reservation that reuses its dates."""
+    with app.app_context():
+        res = Reservation(
+            guest_name='Booking Guest (new)', check_in=date(2026, 12, 31), check_out=date(2027, 1, 2),
+            num_guests=2, status='confirmed', source='booking_com', external_uid='ical-uid-reused',
+            is_block=False, total_price=0.0, payment_status='n/a', payment_method='automatic',
+        )
+        db.session.add(res)
+        db.session.commit()
+        res_id = res.id
+
+    login_admin(client)
+    resp = client.post('/admin/earnings', data={'csv_text': REUSED_DATES_CSV}, follow_redirects=True)
+    assert resp.status_code == 200
+
+    with app.app_context():
+        res = db.session.get(Reservation, res_id)
+        assert res.status == 'confirmed'
+        earn = Earning.query.filter_by(platform='booking', confirmation_code='222').first()
+        assert earn is not None
+        assert earn.reservation_id == res_id
+        assert Earning.query.filter_by(platform='booking', confirmation_code='111').first() is None

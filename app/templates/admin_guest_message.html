@@ -169,6 +169,7 @@
                         <div class="d-flex justify-content-between"><span class="text-muted">{{ _('City tax') }}</span><span>€{{ '%.2f'|format(stay_payment.city_tax) }}</span></div>
                         <div class="d-flex justify-content-between fw-bold border-top pt-1 mt-1"><span>{{ _('Total') }}</span><span>€{{ '%.2f'|format(stay_payment.total) }}</span></div>
                         <div class="d-flex justify-content-between text-success"><span>{{ _('Pay in full today and save') }} 5%</span><span>€{{ '%.2f'|format(stay_payment.full_payment) }}</span></div>
+                        <div class="d-flex justify-content-between text-secondary"><span>{{ _('Deposit') }} (30%)</span><span>€{{ '%.2f'|format(stay_payment.deposit) }}</span></div>
                     </div>
                     <div class="input-group input-group-sm mb-2">
                         <input type="text" class="form-control" id="stay-pay-url" value="{{ stay_pay_url }}" readonly>
@@ -179,7 +180,7 @@
                             💳 {{ _('Open payment page') }}
                         </a>
                     </div>
-                    <div class="form-text mt-1">{{ _('Share this link with the guest. They can choose to pay the full amount or pay in full today at a discount.') }}</div>
+                    <div class="form-text mt-1">{{ _('Share this link with the guest. They can pay in full today with a 5%% discount, or pay a 30%% deposit and settle the balance later.') }}</div>
 
                     <!-- Questura Guest Data -->
                     <hr>

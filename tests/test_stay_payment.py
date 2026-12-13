@@ -1,5 +1,7 @@
 from datetime import date
 
+import stripe
+
 from app import db
 from app.models import Reservation
 
@@ -14,8 +16,8 @@ def _make_reservation(**overrides):
         num_adults=2,
         num_children=0,
         status='confirmed',
-        source='direct',
-        total_price=450.0,
+        source='airbnb',
+        total_price=510.0,
         payment_status='unpaid',
         checkin_token='stay-token',
     )
@@ -26,8 +28,27 @@ def _make_reservation(**overrides):
     return res
 
 
+def _fake_session_create(created):
+    def fake_create(**kwargs):
+        created.update(kwargs)
+
+        class _Session:
+            url = 'https://stripe.test/checkout'
+
+        return _Session()
+
+    return fake_create
+
+
+def _fake_retrieve(created, payment_intent='pi_test_123'):
+    def fake_retrieve(_session_id):
+        return {'metadata': created['metadata'], 'payment_intent': payment_intent}
+
+    return fake_retrieve
+
+
 class TestStayPaymentLink:
-    def test_page_shows_full_and_discounted_totals(self, app, client):
+    def test_page_splits_all_in_total_and_offers_discount_or_deposit(self, app, client):
         with app.app_context():
             _make_reservation()
 
@@ -39,21 +60,13 @@ class TestStayPaymentLink:
         assert '€60.00' in html
         assert '€510.00' in html
         assert '€484.50' in html
+        assert '€153.00' in html
+        assert '€357.00' in html
+        assert 'Pay the full amount' not in html
 
     def test_discounted_checkout_and_success_marks_paid(self, app, client, monkeypatch):
-        import stripe
-
         created = {}
-
-        def fake_create(**kwargs):
-            created.update(kwargs)
-
-            class _Session:
-                url = 'https://stripe.test/checkout'
-
-            return _Session()
-
-        monkeypatch.setattr(stripe.checkout.Session, 'create', fake_create)
+        monkeypatch.setattr(stripe.checkout.Session, 'create', _fake_session_create(created))
         app.config['STRIPE_SECRET_KEY'] = 'sk_test_fake'
 
         with app.app_context():
@@ -66,10 +79,7 @@ class TestStayPaymentLink:
         assert created['metadata']['type'] == 'stay_payment'
         assert created['metadata']['plan'] == 'discounted'
 
-        def fake_retrieve(_session_id):
-            return {'metadata': created['metadata'], 'payment_intent': 'pi_test_123'}
-
-        monkeypatch.setattr(stripe.checkout.Session, 'retrieve', fake_retrieve)
+        monkeypatch.setattr(stripe.checkout.Session, 'retrieve', _fake_retrieve(created))
 
         resp = client.get('/payment/stay-success?session_id=cs_test')
         assert resp.status_code == 302
@@ -79,26 +89,46 @@ class TestStayPaymentLink:
             assert res.payment_status == 'paid'
             assert res.amount_paid == 484.5
 
-    def test_full_amount_checkout(self, app, client, monkeypatch):
-        import stripe
-
+    def test_deposit_then_balance(self, app, client, monkeypatch):
         created = {}
-
-        def fake_create(**kwargs):
-            created.update(kwargs)
-
-            class _Session:
-                url = 'https://stripe.test/checkout'
-
-            return _Session()
-
-        monkeypatch.setattr(stripe.checkout.Session, 'create', fake_create)
+        monkeypatch.setattr(stripe.checkout.Session, 'create', _fake_session_create(created))
         app.config['STRIPE_SECRET_KEY'] = 'sk_test_fake'
 
         with app.app_context():
-            _make_reservation(checkin_token='full-token')
+            res = _make_reservation(checkin_token='deposit-token')
+            rid = res.id
 
-        resp = client.post('/pay/full-token/checkout', data={'plan': 'full'})
+        resp = client.post('/pay/deposit-token/checkout', data={'plan': 'deposit'})
         assert resp.status_code == 303
-        assert created['line_items'][0]['price_data']['unit_amount'] == 51000
-        assert created['metadata']['plan'] == 'full'
+        assert created['line_items'][0]['price_data']['unit_amount'] == 15300
+        assert created['metadata']['plan'] == 'deposit'
+
+        monkeypatch.setattr(stripe.checkout.Session, 'retrieve', _fake_retrieve(created, 'pi_deposit'))
+        resp = client.get('/payment/stay-success?session_id=cs_deposit')
+        assert resp.status_code == 302
+
+        with app.app_context():
+            res = db.session.get(Reservation, rid)
+            assert res.payment_status == 'deposit_paid'
+            assert res.amount_paid == 153.0
+            assert res.total_price == 450.0
+
+        page = client.get('/pay/deposit-token')
+        html = page.get_data(as_text=True)
+        assert 'Pay remaining balance' in html
+        assert '€357.00' in html
+
+        created.clear()
+        resp = client.post('/pay/deposit-token/checkout', data={'plan': 'discounted'})
+        assert resp.status_code == 303
+        assert created['line_items'][0]['price_data']['unit_amount'] == 35700
+        assert created['metadata']['plan'] == 'balance'
+
+        monkeypatch.setattr(stripe.checkout.Session, 'retrieve', _fake_retrieve(created, 'pi_balance'))
+        client.get('/payment/stay-success?session_id=cs_balance')
+
+        with app.app_context():
+            res = db.session.get(Reservation, rid)
+            assert res.payment_status == 'paid'
+            assert res.amount_paid == 510.0
+            assert res.balance_payment_intent_id == 'pi_balance'

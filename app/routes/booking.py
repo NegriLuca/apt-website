@@ -17,6 +17,7 @@ from app.routes.helpers import (
     calculate_refund_percentage,
     create_stay_payment_session,
     get_apartment,
+    get_reservation_amounts,
     get_stay_payment_breakdown,
     is_available,
     send_cancellation_emails,
@@ -87,6 +88,9 @@ def reserve():
                 final_total = coupon.apply_discount(base_total)
                 validated_code = coupon.code
 
+        city_tax = calculate_city_tax(check_in, check_out, num_adults, apartment)
+        grand_total = round(final_total + city_tax, 2)
+
         session['pending_reservation'] = {
             'guest_name': form.guest_name.data,
             'guest_email': form.guest_email.data,
@@ -97,6 +101,8 @@ def reserve():
             'num_children': num_children,
             'base_total': base_total,
             'total_price': final_total,
+            'city_tax': city_tax,
+            'grand_total': grand_total,
             'coupon_code': validated_code,
         }
         return redirect(url_for('routes.checkout'))
@@ -136,12 +142,17 @@ def checkout():
     guest_surcharge_total = guest_surcharge_per_night * nights
     discount_pct = 10 if nights >= 7 else 0
 
-    city_tax = calculate_city_tax(check_in, check_out, num_adults, apartment)
+    city_tax = pending.get('city_tax')
+    if city_tax is None:
+        city_tax = calculate_city_tax(check_in, check_out, num_adults, apartment)
+    city_tax = round(float(city_tax), 2)
     city_tax_rate = get_tax_service(apartment).rate if apartment else 6.0
-    stay_cost = round(total_price - city_tax, 2)
-    full_pay_total = apply_full_payment_discount(total_price)
-    full_pay_savings = round(total_price - full_pay_total, 2)
-    deposit_total = round(total_price * 0.3, 2)
+    accommodation = round(total_price, 2)
+    grand_total = round(accommodation + city_tax, 2)
+    stay_cost = accommodation
+    full_pay_total = apply_full_payment_discount(grand_total)
+    full_pay_savings = round(grand_total - full_pay_total, 2)
+    deposit_total = round(grand_total * 0.3, 2)
 
     stripe_pub = current_app.config.get('STRIPE_PUBLISHABLE_KEY', '')
 
@@ -152,7 +163,7 @@ def checkout():
         nights=nights,
         base_rate=base_rate,
         base_total=base_total,
-        total=total_price,
+        total=grand_total,
         city_tax=city_tax,
         city_tax_rate=city_tax_rate,
         stay_cost=stay_cost,
@@ -195,9 +206,11 @@ def process_payment():
         num_adults = int(pending.get('num_adults', num_guests))
         num_children = int(pending.get('num_children', 0))
         fallback_total = calculate_dynamic_total(check_in_dt, check_out_dt, num_guests=num_guests, base_rate=base_rate)
-        full_total = pending.get('total_price', fallback_total)
-        total_price = apply_full_payment_discount(full_total)
-        tourist_tax_amount = calculate_city_tax(check_in_dt, check_out_dt, num_adults, apartment)
+        total_price = pending.get('total_price', fallback_total)
+        tourist_tax_amount = pending.get('city_tax')
+        if tourist_tax_amount is None:
+            tourist_tax_amount = calculate_city_tax(check_in_dt, check_out_dt, num_adults, apartment)
+        grand_total = round(total_price + tourist_tax_amount, 2)
 
         new_reservation = Reservation(
             guest_name=pending['guest_name'],
@@ -225,7 +238,7 @@ def process_payment():
         send_pending_payment_email(new_reservation)
 
         session['completed_wire_res_id'] = new_reservation.id
-        session['completed_wire_total'] = new_reservation.total_price
+        session['completed_wire_total'] = grand_total
 
         session.pop('pending_reservation', None)
         return redirect(url_for('routes.wire_transfer_instructions'))
@@ -265,18 +278,19 @@ def create_checkout_session():
     fallback_total = calculate_dynamic_total(check_in_dt, check_out_dt, num_guests=num_guests, base_rate=base_rate)
 
     stripe_amount = request.form.get('stripe_amount', 'full')
-    full_total = pending.get('total_price', fallback_total)
-    # tassa soggiorno on top + bollo 2€ se stay >77.47 — per ricevuta sito inclusiva
-    tourist_tax = calculate_city_tax(check_in_dt, check_out_dt, num_adults, apartment)
-    bollo = 2.00 if full_total > 77.47 else 0.0
+    total_price = pending.get('total_price', fallback_total)
+    tourist_tax = pending.get('city_tax')
+    if tourist_tax is None:
+        tourist_tax = calculate_city_tax(check_in_dt, check_out_dt, num_adults, apartment)
+    tourist_tax = round(float(tourist_tax), 2)
+    grand_total = round(total_price + tourist_tax, 2)
     is_deposit = stripe_amount == 'deposit'
     if is_deposit:
-        amount_to_charge = round(full_total * 0.3, 2)
-        invoice_total = full_total  # stay netto = imponibile cedolare
+        amount_to_charge = round(grand_total * 0.3, 2)
+        invoice_total = round(total_price, 2)  # stay netto = imponibile cedolare
     else:
-        stay_discounted = apply_full_payment_discount(full_total)
-        amount_to_charge = round(stay_discounted + tourist_tax + bollo, 2)
-        invoice_total = stay_discounted  # resta netto, totale pagato = amount_to_charge = 188 = 162+24+2
+        amount_to_charge = apply_full_payment_discount(grand_total)
+        invoice_total = round(amount_to_charge - tourist_tax, 2)  # resta netto
 
     stripe.api_key = current_app.config.get('STRIPE_SECRET_KEY')
     if not stripe.api_key:
@@ -364,7 +378,8 @@ def create_checkout_session():
 def guest_pay_stay(token):
     """Public page where a guest can pay an existing reservation.
 
-    Offers two options: the full amount, or 5% off when paying in full today.
+    Offers paying the full stay with a 5% discount, or a 30% deposit now with
+    the balance collected later (no discount).
     """
     reservation = Reservation.query.filter_by(checkin_token=token).first_or_404()
     if reservation.status == 'cancelled':
@@ -373,6 +388,7 @@ def guest_pay_stay(token):
     apartment = get_apartment()
     breakdown = get_stay_payment_breakdown(reservation, apartment)
     already_paid = reservation.payment_status == 'paid' or breakdown['amount_due_full'] <= 0
+    has_partial_payment = breakdown['amount_paid'] > 0 and not already_paid
 
     return render_template(
         'guest_pay_stay.html',
@@ -382,6 +398,7 @@ def guest_pay_stay(token):
         breakdown=breakdown,
         full_pay_discount_pct=5,
         already_paid=already_paid,
+        has_partial_payment=has_partial_payment,
     )
 
 
@@ -390,14 +407,21 @@ def guest_pay_stay_checkout(token):
     reservation = Reservation.query.filter_by(checkin_token=token).first_or_404()
     if reservation.status == 'cancelled':
         abort(404)
+    if reservation.payment_status == 'paid':
+        flash(_('This reservation is already fully paid.'), 'info')
+        return redirect(url_for('routes.guest_pay_stay', token=token))
 
-    plan = request.form.get('plan', 'full')
     breakdown = get_stay_payment_breakdown(reservation)
-    if plan == 'discounted':
-        amount = breakdown['amount_due_full_payment']
+    if breakdown['amount_paid'] > 0:
+        plan = 'balance'
+        amount = breakdown['balance']
     else:
-        plan = 'full'
-        amount = breakdown['amount_due_full']
+        plan = request.form.get('plan', 'discounted')
+        if plan == 'deposit':
+            amount = breakdown['amount_due_deposit']
+        else:
+            plan = 'discounted'
+            amount = breakdown['amount_due_full_payment']
 
     if amount <= 0:
         flash(_('This reservation is already fully paid.'), 'info')
@@ -411,21 +435,45 @@ def guest_pay_stay_checkout(token):
     return redirect(session_data.url, 303)
 
 
-def _apply_stay_payment(reservation, amount, payment_intent=None):
-    """Mark a reservation as paid after a successful stay-payment checkout."""
-    if reservation.payment_status == 'paid':
-        return
-
+def _apply_stay_payment(reservation, amount, payment_intent=None, plan='discounted'):
+    """Mark a reservation as paid (or deposit paid) after a successful stay-payment checkout."""
     try:
         paid_amount = round(float(amount or 0.0), 2)
     except (TypeError, ValueError):
         paid_amount = 0.0
+    if paid_amount <= 0:
+        return
+
+    if payment_intent and payment_intent in (
+        reservation.stripe_payment_intent_id,
+        reservation.balance_payment_intent_id,
+    ):
+        return
+
+    # Normalise imported/manual reservations (stored total = all-in amount) to
+    # the net accommodation amount so later balance math stays correct.
+    if reservation.payment_status != 'deposit_paid' and not (reservation.amount_paid or 0):
+        amounts = get_reservation_amounts(reservation, treat_stored_as_total=True)
+        if reservation.total_price and abs(reservation.total_price - amounts['accommodation']) > 0.005:
+            reservation.total_price = amounts['accommodation']
+        if not reservation.tourist_tax_amount:
+            reservation.tourist_tax_amount = amounts['city_tax']
 
     reservation.amount_paid = round((reservation.amount_paid or 0.0) + paid_amount, 2)
-    reservation.payment_status = 'paid'
+
+    if plan == 'deposit':
+        reservation.payment_status = 'deposit_paid'
+        if payment_intent and not reservation.stripe_payment_intent_id:
+            reservation.stripe_payment_intent_id = payment_intent
+    else:
+        reservation.payment_status = 'paid'
+        if payment_intent:
+            if plan == 'balance':
+                reservation.balance_payment_intent_id = payment_intent
+            elif not reservation.stripe_payment_intent_id:
+                reservation.stripe_payment_intent_id = payment_intent
+
     reservation.payment_method = 'stripe'
-    if payment_intent and not reservation.stripe_payment_intent_id:
-        reservation.stripe_payment_intent_id = payment_intent
     if reservation.status == 'pending':
         reservation.status = 'confirmed'
     if not reservation.cancel_token:
@@ -463,7 +511,7 @@ def stay_payment_success():
     if not reservation or not reservation.checkin_token:
         return redirect(url_for('routes.home'))
 
-    _apply_stay_payment(reservation, meta.get('amount'), checkout_session.get('payment_intent'))
+    _apply_stay_payment(reservation, meta.get('amount'), checkout_session.get('payment_intent'), meta.get('plan', 'discounted'))
 
     flash(_('Payment received. Thank you!'), 'success')
     return redirect(url_for('routes.guest_pay_stay', token=reservation.checkin_token))
@@ -608,8 +656,8 @@ def stripe_webhook():
             res = db.session.get(Reservation, res_id)
             if res and res.payment_status == 'deposit_paid':
                 res.payment_status = 'paid'
-                remaining = round((res.total_price - (res.amount_paid or 0.0)), 2)
-                res.amount_paid = (res.amount_paid or 0.0) + remaining
+                remaining = get_reservation_amounts(res)['balance']
+                res.amount_paid = round((res.amount_paid or 0.0) + remaining, 2)
                 res.balance_payment_intent_id = session_obj.get('payment_intent')
                 db.session.commit()
                 send_payment_verified_email(res)
@@ -617,7 +665,7 @@ def stripe_webhook():
             res_id = int(meta.get('reservation_id', 0))
             res = db.session.get(Reservation, res_id)
             if res:
-                _apply_stay_payment(res, meta.get('amount'), session_obj.get('payment_intent'))
+                _apply_stay_payment(res, meta.get('amount'), session_obj.get('payment_intent'), meta.get('plan', 'discounted'))
         else:
             reservation = _create_reservation_from_stripe(session_obj)
             # try enrich with billing address / charge (fetch expanded session if webhook not expanded)
