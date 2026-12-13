@@ -15,7 +15,9 @@ from app.routes.helpers import (
     calculate_city_tax,
     calculate_dynamic_total,
     calculate_refund_percentage,
+    create_stay_payment_session,
     get_apartment,
+    get_stay_payment_breakdown,
     is_available,
     send_cancellation_emails,
     send_payment_verified_email,
@@ -280,61 +282,66 @@ def create_checkout_session():
     if not stripe.api_key:
         abort(500, 'Stripe secret key is not configured.')
 
-    checkout_session = stripe.checkout.Session.create(
-        line_items=[
-            {
-                'price_data': {
-                    'currency': 'eur',
-                    'product_data': {'name': 'Apartment Booking'},
-                    'unit_amount': int(amount_to_charge * 100),
+    try:
+        checkout_session = stripe.checkout.Session.create(
+            line_items=[
+                {
+                    'price_data': {
+                        'currency': 'eur',
+                        'product_data': {'name': 'Apartment Booking'},
+                        'unit_amount': int(amount_to_charge * 100),
+                    },
+                    'quantity': 1,
+                }
+            ],
+            mode='payment',
+            success_url=url_for('routes.payment_success', _external=True) + '?session_id={CHECKOUT_SESSION_ID}',
+            cancel_url=url_for('routes.checkout', _external=True),
+            customer_email=pending.get('guest_email'),
+            billing_address_collection='required',
+            customer_creation='always',
+            phone_number_collection={'enabled': True},
+            # CF per italiani / documento per stranieri — direttamente su Stripe (fatturazione/ricevuta >77.47)
+            custom_fields=[
+                {
+                    "key": "tipo_documento_fiscale",
+                    "label": {"type": "custom", "custom": "Tipo documento fiscale (per ricevuta)"},
+                    "type": "dropdown",
+                    "dropdown": {
+                        "options": [
+                            {"label": "Codice Fiscale (IT - 16 caratteri)", "value": "cf"},
+                            {"label": "Passaporto", "value": "passport"},
+                            {"label": "Carta d'identità", "value": "idcard"},
+                            {"label": "Altro documento", "value": "other"},
+                        ]
+                    },
+                    "optional": True,
                 },
-                'quantity': 1,
-            }
-        ],
-        mode='payment',
-        success_url=url_for('routes.payment_success', _external=True) + '?session_id={CHECKOUT_SESSION_ID}',
-        cancel_url=url_for('routes.checkout', _external=True),
-        customer_email=pending.get('guest_email'),
-        billing_address_collection='required',
-        customer_creation='always',
-        phone_number_collection={'enabled': True},
-        # CF per italiani / documento per stranieri — direttamente su Stripe (fatturazione/ricevuta >77.47)
-        custom_fields=[
-            {
-                "key": "tipo_documento_fiscale",
-                "label": {"type": "custom", "custom": "Tipo documento fiscale (per ricevuta)"},
-                "type": "dropdown",
-                "dropdown": {
-                    "options": [
-                        {"label": "Codice Fiscale (IT - 16 caratteri)", "value": "cf"},
-                        {"label": "Passaporto", "value": "passport"},
-                        {"label": "Carta d'identità", "value": "id_card"},
-                        {"label": "Altro documento", "value": "other"},
-                    ]
+                {
+                    "key": "codice_fiscale_documento",
+                    "label": {"type": "custom", "custom": "CF (16 char) o N. Passaporto/Documento (stranieri)"},
+                    "type": "text",
+                    "optional": True,
                 },
-                "optional": True,
+            ],
+            metadata={
+                'guest_name': pending.get('guest_name', 'Guest'),
+                'guest_email': pending.get('guest_email', ''),
+                'check_in': pending['check_in'],
+                'check_out': pending['check_out'],
+                'num_guests': str(num_guests),
+                'num_adults': str(num_adults),
+                'num_children': str(num_children),
+                'total_price': str(invoice_total),
+                'amount_paid': str(amount_to_charge),
+                'is_deposit': str(is_deposit),
+                'coupon_code': pending.get('coupon_code', ''),
             },
-            {
-                "key": "codice_fiscale_documento",
-                "label": {"type": "custom", "custom": "CF (16 char) o N. Passaporto/Documento (stranieri)"},
-                "type": "text",
-                "optional": True,
-            },
-        ],
-        metadata={
-            'guest_name': pending.get('guest_name', 'Guest'),
-            'guest_email': pending.get('guest_email', ''),
-            'check_in': pending['check_in'],
-            'check_out': pending['check_out'],
-            'num_guests': str(num_guests),
-            'num_adults': str(num_adults),
-            'num_children': str(num_children),
-            'total_price': str(invoice_total),
-            'amount_paid': str(amount_to_charge),
-            'is_deposit': str(is_deposit),
-            'coupon_code': pending.get('coupon_code', ''),
-        },
-    )
+        )
+    except stripe.error.StripeError as ex:
+        current_app.logger.error('Stripe checkout session creation failed: %s', ex)
+        flash(_('Payment provider error. Please try again or contact us.'), 'danger')
+        return redirect(url_for('routes.checkout'))
 
     session['pending_stripe_session'] = {
         'guest_name': pending.get('guest_name', 'Guest'),
@@ -351,6 +358,115 @@ def create_checkout_session():
     }
 
     return redirect(checkout_session.url, 303)
+
+
+@bp.route('/pay/<token>')
+def guest_pay_stay(token):
+    """Public page where a guest can pay an existing reservation.
+
+    Offers two options: the full amount, or 5% off when paying in full today.
+    """
+    reservation = Reservation.query.filter_by(checkin_token=token).first_or_404()
+    if reservation.status == 'cancelled':
+        abort(404)
+
+    apartment = get_apartment()
+    breakdown = get_stay_payment_breakdown(reservation, apartment)
+    already_paid = reservation.payment_status == 'paid' or breakdown['amount_due_full'] <= 0
+
+    return render_template(
+        'guest_pay_stay.html',
+        reservation=reservation,
+        apartment=apartment,
+        token=token,
+        breakdown=breakdown,
+        full_pay_discount_pct=5,
+        already_paid=already_paid,
+    )
+
+
+@bp.route('/pay/<token>/checkout', methods=['POST'])
+def guest_pay_stay_checkout(token):
+    reservation = Reservation.query.filter_by(checkin_token=token).first_or_404()
+    if reservation.status == 'cancelled':
+        abort(404)
+
+    plan = request.form.get('plan', 'full')
+    breakdown = get_stay_payment_breakdown(reservation)
+    if plan == 'discounted':
+        amount = breakdown['amount_due_full_payment']
+    else:
+        plan = 'full'
+        amount = breakdown['amount_due_full']
+
+    if amount <= 0:
+        flash(_('This reservation is already fully paid.'), 'info')
+        return redirect(url_for('routes.guest_pay_stay', token=token))
+
+    session_data = create_stay_payment_session(reservation, amount, plan)
+    if not session_data:
+        flash(_('Failed to create the payment link. Check Stripe configuration.'), 'danger')
+        return redirect(url_for('routes.guest_pay_stay', token=token))
+
+    return redirect(session_data.url, 303)
+
+
+def _apply_stay_payment(reservation, amount, payment_intent=None):
+    """Mark a reservation as paid after a successful stay-payment checkout."""
+    if reservation.payment_status == 'paid':
+        return
+
+    try:
+        paid_amount = round(float(amount or 0.0), 2)
+    except (TypeError, ValueError):
+        paid_amount = 0.0
+
+    reservation.amount_paid = round((reservation.amount_paid or 0.0) + paid_amount, 2)
+    reservation.payment_status = 'paid'
+    reservation.payment_method = 'stripe'
+    if payment_intent and not reservation.stripe_payment_intent_id:
+        reservation.stripe_payment_intent_id = payment_intent
+    if reservation.status == 'pending':
+        reservation.status = 'confirmed'
+    if not reservation.cancel_token:
+        reservation.cancel_token = secrets.token_urlsafe(32)
+    if not reservation.access_token:
+        reservation.generate_access_token()
+
+    db.session.commit()
+
+    try:
+        send_payment_verified_email(reservation)
+    except Exception as exc:
+        current_app.logger.error('Stay payment email failed for reservation #%s: %s', reservation.id, exc)
+
+
+@bp.route('/payment/stay-success')
+def stay_payment_success():
+    """Landing page after a Stripe stay-payment checkout completes."""
+    session_id = request.args.get('session_id')
+    if not session_id:
+        return redirect(url_for('routes.home'))
+
+    stripe.api_key = current_app.config.get('STRIPE_SECRET_KEY')
+    try:
+        checkout_session = stripe.checkout.Session.retrieve(session_id)
+    except Exception:
+        flash(_('Payment verification failed. Please contact support.'), 'danger')
+        return redirect(url_for('routes.home'))
+
+    meta = checkout_session.get('metadata') or {}
+    if meta.get('type') != 'stay_payment':
+        return redirect(url_for('routes.home'))
+
+    reservation = db.session.get(Reservation, int(meta.get('reservation_id', 0)))
+    if not reservation or not reservation.checkin_token:
+        return redirect(url_for('routes.home'))
+
+    _apply_stay_payment(reservation, meta.get('amount'), checkout_session.get('payment_intent'))
+
+    flash(_('Payment received. Thank you!'), 'success')
+    return redirect(url_for('routes.guest_pay_stay', token=reservation.checkin_token))
 
 
 @bp.route('/payment/success')
@@ -497,6 +613,11 @@ def stripe_webhook():
                 res.balance_payment_intent_id = session_obj.get('payment_intent')
                 db.session.commit()
                 send_payment_verified_email(res)
+        elif meta.get('type') == 'stay_payment':
+            res_id = int(meta.get('reservation_id', 0))
+            res = db.session.get(Reservation, res_id)
+            if res:
+                _apply_stay_payment(res, meta.get('amount'), session_obj.get('payment_intent'))
         else:
             reservation = _create_reservation_from_stripe(session_obj)
             # try enrich with billing address / charge (fetch expanded session if webhook not expanded)

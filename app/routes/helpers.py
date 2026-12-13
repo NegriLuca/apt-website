@@ -409,6 +409,86 @@ def create_balance_payment_session(reservation):
         return None
 
 
+def get_stay_payment_breakdown(reservation, apartment=None):
+    """Return the amounts to show on a stay-payment link.
+
+    ``Reservation.total_price`` is treated as the accommodation (net) amount;
+    the city tax is calculated from dates/adults with the same pricing helpers
+    used by the public booking flow. The full-payment discount is applied to the
+    grand total (accommodation + city tax), matching the checkout page.
+    """
+    apartment = apartment or get_apartment()
+
+    accommodation = round(float(reservation.total_price or 0.0), 2)
+    if accommodation <= 0:
+        accommodation = calculate_dynamic_total(
+            reservation.check_in,
+            reservation.check_out,
+            num_guests=reservation.num_guests or 2,
+            base_rate=apartment.price_per_night if apartment else 130.0,
+        )
+
+    adults = reservation.num_adults or reservation.num_guests or 2
+    city_tax = calculate_city_tax(reservation.check_in, reservation.check_out, adults, apartment)
+    total = round(accommodation + city_tax, 2)
+    full_payment = apply_full_payment_discount(total)
+    amount_paid = round(float(reservation.amount_paid or 0.0), 2)
+
+    return {
+        'accommodation': accommodation,
+        'city_tax': city_tax,
+        'total': total,
+        'full_payment': full_payment,
+        'savings': round(total - full_payment, 2),
+        'amount_paid': amount_paid,
+        'amount_due_full': round(max(total - amount_paid, 0.0), 2),
+        'amount_due_full_payment': round(max(full_payment - amount_paid, 0.0), 2),
+    }
+
+
+def create_stay_payment_session(reservation, amount, plan='full'):
+    """Create a Stripe checkout Session to collect the stay amount.
+
+    ``plan`` is ``'full'`` (pay the whole total) or ``'discounted'`` (5% off
+    when paying in full today). Returns the Session or None on failure.
+    """
+    amount = round(float(amount or 0.0), 2)
+    if amount <= 0:
+        return None
+
+    stripe.api_key = current_app.config.get('STRIPE_SECRET_KEY')
+    if not stripe.api_key:
+        return None
+
+    try:
+        return stripe.checkout.Session.create(
+            line_items=[
+                {
+                    'price_data': {
+                        'currency': 'eur',
+                        'product_data': {'name': 'Stay Payment — Lotto 235 Garbatella'},
+                        'unit_amount': int(round(amount * 100)),
+                    },
+                    'quantity': 1,
+                }
+            ],
+            mode='payment',
+            success_url=url_for('routes.stay_payment_success', _external=True)
+            + '?session_id={CHECKOUT_SESSION_ID}',
+            cancel_url=url_for('routes.guest_pay_stay', token=reservation.checkin_token, _external=True),
+            customer_email=reservation.guest_email or None,
+            metadata={
+                'reservation_id': str(reservation.id),
+                'type': 'stay_payment',
+                'plan': plan,
+                'amount': f'{amount:.2f}',
+            },
+        )
+    except Exception as exc:
+        current_app.logger.error('Failed to create stay payment session for reservation #%s: %s', reservation.id, exc)
+        return None
+
+
 def send_balance_invoice_email(reservation, payment_url):
     try:
         apt = get_apartment()

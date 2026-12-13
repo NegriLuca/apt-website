@@ -4,6 +4,7 @@ import os
 import secrets
 from datetime import UTC, date, datetime, timedelta
 
+import stripe
 from flask import Response, abort, current_app, flash, jsonify, redirect, render_template, request, url_for
 from flask_babel import gettext as _
 from flask_login import current_user, login_required, login_user, logout_user
@@ -22,7 +23,12 @@ from app.models import (
     User,
 )
 from app.routes import bp
-from app.routes.helpers import create_balance_payment_session, create_tourist_tax_payment_session, get_apartment
+from app.routes.helpers import (
+    create_balance_payment_session,
+    create_tourist_tax_payment_session,
+    get_apartment,
+    get_stay_payment_breakdown,
+)
 
 # ── Auth ─────────────────────────────────────────────────────────────────────
 
@@ -2061,6 +2067,8 @@ def admin_guest_message(reservation_id: int) -> Response | str:
     tax_service = TouristTaxService(apt)
     tax_amount = tax_service.calculate_tax(res) if apt else 0.0
     tax_link = url_for('routes.guest_tax_link', token=res.checkin_token, _external=True)
+    stay_pay_url = url_for('routes.guest_pay_stay', token=res.checkin_token, _external=True)
+    stay_payment = get_stay_payment_breakdown(res, apt)
     city_tax_enabled = bool(res.guest_city_tax_enabled)
     if city_tax_enabled and tax_amount > 0 and not res.tourist_tax_paid:
         tax_block = f"""
@@ -2194,6 +2202,8 @@ See you soon,
         keypad_status=keypad_status,
         tax_amount=tax_amount,
         city_tax_enabled=city_tax_enabled,
+        stay_pay_url=stay_pay_url,
+        stay_payment=stay_payment,
     )
 
 
